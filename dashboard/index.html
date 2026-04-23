@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Smart City — Air Quality Monitor</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 2rem; background:#fafafa; }
+    h1 { margin: 0 0 .25rem; }
+    h2 { margin: 2rem 0 .5rem; font-size: 1.1rem; color:#444; }
+    .meta { color:#666; margin-bottom:1rem; font-size: 0.95em; }
+    table { border-collapse: collapse; width: 100%; background:#fff; }
+    th, td { padding: .55rem .8rem; text-align: left; border-bottom: 1px solid #eee; }
+    th { background:#f0f0f0; font-size: 0.9em; }
+    tr.normal td { background:#e8f7ea; }
+    tr.alert td  { background:#fdecea; font-weight:600; }
+    .pill { padding: 2px 8px; border-radius: 10px; font-size: 0.85em; }
+    .pill.normal { background:#2e7d32; color:#fff; }
+    .pill.alert  { background:#c62828; color:#fff; }
+    .proto { font-size: 0.8em; color:#555; }
+    svg.spark { display:block; }
+    .empty { color:#999; font-style: italic; padding: .6rem .8rem; }
+  </style>
+</head>
+<body>
+  <h1>Smart City — Air Quality Monitor</h1>
+  <div class="meta">
+    Source: <code>VDS (Kafka → SSE)</code> &middot;
+    Last event: <span id="updated">—</span> &middot;
+    Events received: <span id="count">0</span> &middot;
+    Alerts: <span id="alertCount">0</span>
+  </div>
+
+  <table>
+    <thead>
+      <tr>
+        <th>Sensor</th><th>Location</th><th>Protocol</th>
+        <th>AQI</th><th>Trend (last 20)</th>
+        <th>PM2.5</th><th>CO₂</th>
+        <th>Timestamp (IST)</th><th>Status</th>
+      </tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+
+  <h2>Alert History</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Time (IST)</th><th>Sensor</th><th>Location</th><th>Protocol</th><th>AQI</th>
+      </tr>
+    </thead>
+    <tbody id="alerts"></tbody>
+  </table>
+
+<script>
+  const THRESHOLD = 150;
+  const ALERT_HOLD_MS = 5_000;
+  const SPARK_LEN = 20;
+  const ALERT_LIMIT = 50;
+
+  const latest   = new Map();   // sensor_id -> { env, alertUntil }
+  const history  = new Map();   // sensor_id -> [aqi, ...]   last SPARK_LEN values
+  const alerts   = [];          // [{ time, env }]
+  let count = 0;
+
+  const fmtIST = (d) =>
+    new Date(d).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", hour12: false });
+
+  function sparkline(vals, alert) {
+    if (!vals.length) return "";
+    const w = 120, h = 30, pad = 2;
+    const min = Math.min(...vals, THRESHOLD);
+    const max = Math.max(...vals, THRESHOLD);
+    const span = Math.max(1, max - min);
+    const step = (w - 2 * pad) / Math.max(1, SPARK_LEN - 1);
+    const pts = vals.map((v, i) =>
+      `${(pad + i * step).toFixed(1)},${(h - pad - ((v - min) / span) * (h - 2 * pad)).toFixed(1)}`
+    ).join(" ");
+    const thY = (h - pad - ((THRESHOLD - min) / span) * (h - 2 * pad)).toFixed(1);
+    const stroke = alert ? "#c62828" : "#2e7d32";
+    return `<svg class="spark" width="${w}" height="${h}">
+      <line x1="0" y1="${thY}" x2="${w}" y2="${thY}" stroke="#999" stroke-dasharray="3,3" stroke-width="1"/>
+      <polyline points="${pts}" fill="none" stroke="${stroke}" stroke-width="1.8"/>
+    </svg>`;
+  }
+
+  function render() {
+    const tbody = document.getElementById("rows");
+    tbody.innerHTML = "";
+    const rows = [...latest.values()].sort((a, b) => a.env.node_id.localeCompare(b.env.node_id));
+    const now = Date.now();
+    for (const { env: e, alertUntil } of rows) {
+      const aqi = e.values.aqi;
+      const alert = aqi > THRESHOLD || now < alertUntil;
+      const tr = document.createElement("tr");
+      tr.className = alert ? "alert" : "normal";
+      tr.innerHTML = `
+        <td>${e.node_id}</td>
+        <td>${e.location ?? ""}</td>
+        <td class="proto">${e.source_protocol}</td>
+        <td>${aqi}</td>
+        <td>${sparkline(history.get(e.node_id) || [], alert)}</td>
+        <td>${e.values.pm25 ?? ""}</td>
+        <td>${e.values.co2 ?? ""}</td>
+        <td>${fmtIST(e.timestamp)}</td>
+        <td><span class="pill ${alert ? "alert" : "normal"}">${alert ? "ALERT" : "Normal"}</span></td>`;
+      tbody.appendChild(tr);
+    }
+
+    const atbody = document.getElementById("alerts");
+    atbody.innerHTML = "";
+    if (!alerts.length) {
+      atbody.innerHTML = `<tr><td colspan="5" class="empty">No alerts yet.</td></tr>`;
+    } else {
+      for (const { time, env } of alerts) {
+        const tr = document.createElement("tr");
+        tr.className = "alert";
+        tr.innerHTML = `
+          <td>${fmtIST(time)}</td>
+          <td>${env.node_id}</td>
+          <td>${env.location ?? ""}</td>
+          <td class="proto">${env.source_protocol}</td>
+          <td>${env.values.aqi}</td>`;
+        atbody.appendChild(tr);
+      }
+    }
+    document.getElementById("alertCount").textContent = alerts.length;
+  }
+
+  const es = new EventSource("/stream");
+  es.onmessage = (m) => {
+    try {
+      const e = JSON.parse(m.data);
+      const prev = latest.get(e.node_id);
+      const breachNow = e.values.aqi > THRESHOLD;
+      const holdActive = prev && Date.now() < prev.alertUntil;
+      const alertUntil = breachNow ? Date.now() + ALERT_HOLD_MS : (prev ? prev.alertUntil : 0);
+      const env = (holdActive && !breachNow) ? prev.env : e;
+      latest.set(e.node_id, { env, alertUntil });
+
+      // sparkline history — always track the live reading, not the pinned one
+      const h = history.get(e.node_id) || [];
+      h.push(e.values.aqi);
+      if (h.length > SPARK_LEN) h.shift();
+      history.set(e.node_id, h);
+
+      // alert history — record every breach as it arrives
+      if (breachNow) {
+        alerts.unshift({ time: Date.now(), env: e });
+        if (alerts.length > ALERT_LIMIT) alerts.pop();
+      }
+
+      count += 1;
+      document.getElementById("count").textContent = count;
+      document.getElementById("updated").textContent =
+        new Date().toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour12: false });
+      render();
+    } catch (err) { /* ignore */ }
+  };
+  setInterval(render, 1000);
+  es.onerror = () => {
+    document.getElementById("updated").textContent = "reconnecting…";
+  };
+</script>
+</body>
+</html>

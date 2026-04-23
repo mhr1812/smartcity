@@ -1,0 +1,5 @@
+flask
+flask-cors
+influxdb3-python>=0.18.0
+confluent-kafka
+requests

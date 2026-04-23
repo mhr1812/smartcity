@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.DS_Store
+# SQLite file from the earlier scaffold; InfluxDB is used now.
+backend/readings.db

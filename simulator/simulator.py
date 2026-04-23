@@ -7,12 +7,12 @@ Protocol mix exercises ADR-01:
                          locally into one MQTT transmission (NFR-07 duty-cycle);
                          deliberately breaches AQI=180 every 30s.
 """
-import json, random, socket, sys, threading, time
+import json, os, random, socket, sys, threading, time
 from datetime import datetime, timezone
 import requests
 
-IGW_HTTP = "http://localhost:5060/ingest/http"
-IGW_MQTT = ("localhost", 1883)
+IGW_HTTP = os.getenv("IGW_HTTP_URL", "http://localhost:5060/ingest/http")
+IGW_MQTT = (os.getenv("IGW_MQTT_HOST", "localhost"), int(os.getenv("IGW_MQTT_PORT", "1883")))
 INTERVAL = 5
 
 

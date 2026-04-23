@@ -273,3 +273,117 @@ influxdb3 query --database smartcity --token "$INFLUX_TOKEN" \
 | `ConnectionRefusedError` in TDS | InfluxDB died; TDS will error until it's restarted. Restart both InfluxDB and TDS |
 | `email send failed: nodename nor servname provided` | DNS unreachable or blocked — email optional; ignore if alerts are only needed via console/SMS-fallback |
 | Dashboard stays blank | Browser blocked SSE — open DevTools Console; check `GET /stream` returns 200 |
+
+---
+
+## Docker setup (alternative to native install)
+
+You can run Kafka + InfluxDB as Docker containers and either (a) run all 7 app services inside Docker too, or (b) keep Kafka/InfluxDB in Docker and run the 7 services natively against them.
+
+### Install Docker
+
+**macOS:**
+
+- **Docker Desktop** (GUI, easiest): https://www.docker.com/products/docker-desktop/ — drag to Applications, launch, wait for whale icon in menu bar. Includes `docker compose` as a subcommand.
+- **Colima** (CLI only, lighter): `brew install colima docker docker-compose && colima start`. If `docker compose` (with space) isn't recognised, use the hyphenated form `docker-compose` everywhere, or link the plugin: `mkdir -p ~/.docker/cli-plugins && ln -sfn "$(brew --prefix)/bin/docker-compose" ~/.docker/cli-plugins/docker-compose`.
+
+**Windows:**
+
+- **Docker Desktop**: https://www.docker.com/products/docker-desktop/ — installer handles everything including the WSL2 backend.
+
+Verify:
+```bash
+docker --version
+docker-compose --version   # or: docker compose version
+```
+
+### Option A — Everything in Docker (all 9 containers)
+
+From the project root:
+
+```bash
+# 1. Start only infra first (app services need a token that doesn't exist yet)
+docker-compose up -d --build kafka kafka-init influxdb
+
+# 2. Bootstrap InfluxDB — creates admin token + 'smartcity' database
+./docker_bootstrap.sh           # macOS / Linux / WSL2
+# Copy the printed export line
+
+# 3. Export the token, then bring up the 7 app services
+export INFLUX_TOKEN=<paste-from-step-2>
+docker-compose up -d --build
+```
+
+**Windows PowerShell** (step 2 & 3 different):
+
+```powershell
+# Bootstrap (equivalent of docker_bootstrap.sh)
+docker-compose exec -T influxdb influxdb3 create token --admin
+# Copy the apiv3_... token from the output
+
+$env:INFLUX_TOKEN = "<paste-token>"
+docker-compose exec -T influxdb influxdb3 create database smartcity --token $env:INFLUX_TOKEN
+
+docker-compose up -d --build
+```
+
+Dashboard: `http://localhost:5070/`
+API Gateway: `http://localhost:5080/api/v1/history`
+
+**Subsequent runs** (token persists in the `influxdb-data` volume):
+
+```bash
+export INFLUX_TOKEN=<same-token-as-before>
+docker-compose up -d
+```
+
+### Option B — Only Kafka + InfluxDB in Docker, 7 services native
+
+Useful if you want to watch logs in separate terminals or iterate on code without rebuilding images.
+
+```bash
+# 1. Start just Kafka + InfluxDB in Docker
+docker-compose up -d --build kafka kafka-init influxdb
+
+# 2. Bootstrap (prints the token export line)
+./docker_bootstrap.sh
+
+# 3. In each new terminal, export these before running a service
+export INFLUX_TOKEN=<from-bootstrap>
+export KAFKA_BOOTSTRAP=localhost:9092
+export INFLUX_HOST=http://localhost:8181
+
+# 4. Run each of the 7 services in its own terminal (or use run_all.sh)
+python igw/igw.py       # terminal 1
+python spe/spe.py       # terminal 2
+python tds/tds.py       # terminal 3
+python ans/ans.py       # terminal 4
+python vds/vds.py       # terminal 5
+python api_gateway/gw.py # terminal 6
+python simulator/simulator.py # terminal 7 — start last
+```
+
+Tip: save the three exports to a `.envrc` file, then `source .envrc` in each new terminal.
+
+### Docker commands cheat sheet
+
+```bash
+docker-compose ps              # show status of all containers
+docker-compose logs -f ans     # tail ANS logs
+docker-compose logs -f tds     # tail TDS logs
+docker-compose down            # stop everything (data persists in volume)
+docker-compose down -v         # stop + wipe InfluxDB data (forces fresh token)
+docker-compose restart spe     # restart one service
+```
+
+### Docker-specific troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `docker: unknown command: docker compose` | Use hyphen form: `docker-compose ...`. Or link plugin: `mkdir -p ~/.docker/cli-plugins && ln -sfn "$(brew --prefix)/bin/docker-compose" ~/.docker/cli-plugins/docker-compose` |
+| `failed to resolve reference "bitnami/kafka:3.9"` | Bitnami pulled the tag. Image in compose is now `apache/kafka:3.9.0` — pull again |
+| `Failed to bind address` in InfluxDB logs | Port 8181 already in use by a native `influxdb3` process — `pkill -f "influxdb3 serve"` |
+| `WARN[0000] The "INFLUX_TOKEN" variable is not set` | Only matters for app services (tds, gw). Safe to ignore when launching kafka/influxdb/kafka-init |
+| `ERROR: could not parse token from influxdb3 output` in bootstrap | You used `docker compose` form in the script; use `docker-compose` (hyphen) — script is already updated |
+| Containers exit immediately | `docker-compose logs <service>` — usually a missing env var or stale `INFLUX_TOKEN` |
+| Token lost after `down -v` | Expected: `-v` wipes the volume. Re-run `./docker_bootstrap.sh` to generate a fresh one |
